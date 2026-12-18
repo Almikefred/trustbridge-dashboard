@@ -35,6 +35,29 @@ export async function registerStellarAddress(
     };
   }
 
+  const user = await prisma.user.findUnique({
+    where: { id: session.user.id },
+    select: { banned: true },
+  });
+  if (user?.banned) {
+    return { success: false, error: "Account is banned" };
+  }
+
+  const existingClaim = await prisma.registration.findFirst({
+    where: {
+      stellarAddress: trimmed,
+      deletedAt: null,
+      userId: { not: session.user.id },
+    },
+    select: { id: true },
+  });
+  if (existingClaim) {
+    return {
+      success: false,
+      error: "This Stellar address is already registered to another account",
+    };
+  }
+
   const checkResult = await checkStellarAddress(trimmed);
   if (checkResult.errors.length > 0 && !checkResult.funded && !checkResult.trustline) {
     // Soft-fail Horizon errors only when we got nothing useful back.
