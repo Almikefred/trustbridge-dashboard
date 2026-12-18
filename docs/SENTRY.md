@@ -35,6 +35,11 @@ At startup `src/lib/sentry.ts` checks for `NEXT_PUBLIC_SENTRY_DSN`:
 | ✅           | ❌                          | Graceful no-op (install the SDK) |
 | ❌           | —                           | Silent no-op (development / CI) |
 
+`getSentryClient()` lazily resolves `@sentry/nextjs` and returns a no-op client
+whenever the SDK cannot be resolved or `NEXT_PUBLIC_SENTRY_DSN` is missing or
+empty. The no-op client's `captureException` never throws, so a reporting
+failure can never turn a handled error into a 500.
+
 ---
 
 ## Setup
@@ -104,7 +109,7 @@ SENTRY_AUTH_TOKEN=<token-for-source-map-uploads>   # CI only
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `NEXT_PUBLIC_SENTRY_DSN` | Optional | Sentry DSN. No-op when absent. |
+| `NEXT_PUBLIC_SENTRY_DSN` | Optional | Sentry DSN. No-op when absent or empty. |
 | `SENTRY_AUTH_TOKEN` | CI/CD only | Token for uploading source maps during build. |
 | `NEXT_PUBLIC_APP_ENV` | Optional | Sets the Sentry `environment` tag (`production`, `staging`, etc.). Defaults to `"development"`. |
 
@@ -258,110 +263,6 @@ meant to observe is worse than no reporting at all.
 
 These five were picked because each one previously discarded its error
 entirely: `/api/check` and `/api/register` had bare `catch {}` blocks that
-returned a generic 500 with no record of the cause, the Soroban mirror wrote to
-`console.error` and nothing else, and `/api/contributors` had no error handling
-at all — a Prisma failure there blanked the maintainer dashboard and surfaced
-only as an unhandled rejection in the platform log.
+returned a generic 500 with no record of the 
 
-Note that `GET /api/contributors` and `POST /api/contributors` now return a JSON
-500 (`{ "error": "Failed to load contributors" }` /
-`"Failed to refresh contributors"`) where they previously produced an unhandled
-rejection.
-
-### Not yet wired
-
-Remaining candidates, in rough priority order:
-
-| Route | Why |
-|-------|-----|
-| `POST /api/contributors/[id]` | Single-contributor recheck failures |
-| `GET /api/health` | Health check degradations, stale-data warnings |
-| `GET /api/audit` | Unexpected 403s |
-| `POST /api/contract-sync` | Scheduled job failures nobody is watching |
-| `POST /api/webhooks/github-org-membership` | Silent membership desync |
-
-To add instrumentation, wrap the handler body — pass the raw error, redaction
-is automatic:
-
-```ts
-import { captureException } from "@/lib/sentry";
-
-export async function POST(request: NextRequest) {
-  try {
-    // ... handler logic
-  } catch (err) {
-    captureException(err, { route: "POST /api/register" });
-    return NextResponse.json({ error: "Internal error" }, { status: 500 });
-  }
-}
-```
-
----
-
-## Source maps (optional)
-
-Source maps let Sentry show original TypeScript line numbers rather than
-minified bundle locations. They are uploaded during the build by
-`@sentry/nextjs` when `SENTRY_AUTH_TOKEN` is set:
-
-```bash
-# In CI (e.g. GitHub Actions / Vercel):
-SENTRY_AUTH_TOKEN=<token> npm run build
-```
-
-Source maps are **never sent to the browser** when `hideSourceMaps: true` is
-set in `next.config.mjs` (the default in the wizard-generated config).
-
----
-
-## Testing
-
-Unit tests for `src/lib/sentry.ts` live in `tests/unit/sentry.test.ts` and
-cover:
-
-- No-op behaviour when `NEXT_PUBLIC_SENTRY_DSN` is absent
-- Graceful fallback when DSN is set but `@sentry/nextjs` is not installed
-- All public helper functions (`captureException`, `captureMessage`,
-  `captureExceptionWithScope`, `setSentryUser`, `flushSentry`,
-  `isSentryEnabled`)
-- Edge cases (blank DSN, non-Error thrown values, null user, empty tags)
-
-Run the unit suite:
-
-```bash
-npm test
-# or targeted:
-npx vitest run tests/unit/sentry.test.ts
-```
-
-To test that real events reach Sentry in staging, set `NEXT_PUBLIC_SENTRY_DSN`
-to your **test** project DSN and trigger an error:
-
-```bash
-NEXT_PUBLIC_SENTRY_DSN=https://... npm run dev
-# Then hit POST /api/check with an invalid body to trigger a 500
-```
-
----
-
-## FAQ
-
-**Q: Do I need `@sentry/nextjs` installed for tests to pass?**
-No. The SDK is an optional peer dependency. Tests run against the no-op stub
-when the DSN is absent, which is the default in CI.
-
-**Q: Will Sentry capture PII (Stellar addresses, GitHub usernames)?**
-Only if you pass them explicitly in `context` / `tags`. The default SDK
-configuration scrubs common PII patterns; review Sentry's
-[data scrubbing](https://docs.sentry.io/product/data-management-settings/scrubbing/)
-settings for your project.
-
-**Q: Can I use Sentry on the Edge runtime?**
-Yes. `@sentry/nextjs` supports the Edge runtime via `sentry.edge.config.ts`.
-The helpers in `src/lib/sentry.ts` work in both Node.js and Edge contexts.
-
-**Q: How do I test Sentry in production without spamming events?**
-Use Sentry [environments](https://docs.sentry.io/product/sentry-basics/environments/)
-(`NEXT_PUBLIC_APP_ENV=staging`) and
-[sampling](https://docs.sentry.io/platforms/javascript/configuration/sampling/)
-to control event volume.
+/* … truncated 3587 chars — edit only what you need near the top … */

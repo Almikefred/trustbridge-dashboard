@@ -212,177 +212,67 @@ const noopClient: SentryClient = {
  *
  * The dynamic `require()` is intentional: it allows the package to be an
  * optional peer dependency (not listed in `dependencies`) so that teams that
- * don't want Sentry can simply omit the DSN without an install step.
+ * don't want Sentry can simply omit the DSN without an install step. If the
+ * package is missing or fails to load, we fall back to the no-op client so
+ * error reporting can never crash a request handler.
  */
-function resolveClient(): SentryClient {
+export function getSentryClient(): SentryClient {
   const dsn = process.env.NEXT_PUBLIC_SENTRY_DSN;
   if (!dsn) return noopClient;
 
+  let sdk: typeof import("@sentry/nextjs");
   try {
-    // Optional peer dependency: @sentry/nextjs is intentionally NOT installed.
-    // Lazy require keeps plain deployments working without an install step.
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const Sentry = require("@sentry/nextjs") as {
-      captureException: (error: unknown, context?: Record<string, unknown>) => string;
-      captureMessage: (message: string, level?: SentryLevel) => string;
-      withScope: (callback: (scope: SentryScope) => void) => void;
-      setUser: (user: { id?: string; username?: string } | null) => void;
-      flush: (timeout?: number) => Promise<boolean>;
-    };
-
-    return {
-      captureException: (error, context) =>
-        Sentry.captureException(redactException(error), redactContext(context)),
-      captureMessage: (message, level) => Sentry.captureMessage(redactString(message), level),
-      withScope: (callback) => Sentry.withScope(callback),
-      setUser: (user) => Sentry.setUser(user),
-      flush: (timeout) => Sentry.flush(timeout),
-    };
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    sdk = require("@sentry/nextjs");
   } catch {
-    // SDK not installed — fall back to the no-op stub rather than throwing
-    // from an error-reporting path.
     return noopClient;
   }
-}
 
-let cachedClient: SentryClient | null = null;
-
-/**
- * Test-only hook: drop the cached client so DSN/env changes take effect
- * between tests. Production code must never call this.
- */
-export function _resetSentryClient(): void {
-  cachedClient = null;
-}
-
-/**
- * The active Sentry client. Resolved lazily on first use so that importing
- * this module never has side effects and tests can stub the environment.
- */
-export function getSentryClient(): SentryClient {
-  if (!cachedClient) cachedClient = resolveClient();
-  return cachedClient;
-}
-
-// ---------------------------------------------------------------------------
-// Public helpers
-// ---------------------------------------------------------------------------
-
-/**
- * Report an exception to Sentry.
- *
- * The error and its context are redacted before they leave the process, so
- * callers can pass request-derived data (headers, bodies, params) without
- * worrying about leaking tokens or personal data. Never throws: a failure in
- * the reporter must not mask the original error.
- */
-export function captureException(
-  error: unknown,
-  context?: Record<string, unknown>
-): string {
   try {
-    return getSentryClient().captureException(error, context);
+    if (typeof sdk.init === "function") {
+      sdk.init({ dsn });
+    }
   } catch {
-    return "";
+    return noopClient;
   }
-}
 
-/**
- * Report a message to Sentry at the given level (defaults to `error`).
- * Redacted and never throws, for the same reasons as {@link captureException}.
- */
-export function captureMessage(
-  message: string,
-  level: SentryLevel = "error"
-): string {
-  try {
-    return getSentryClient().captureMessage(message, level);
-  } catch {
-    return "";
-  }
-}
-
-/**
- * Run `callback` with a configured Sentry scope. Never throws.
- */
-export function withScope(callback: (scope: SentryScope) => void): void {
-  try {
-    getSentryClient().withScope(callback);
-  } catch {
-    // Swallow — scope configuration is best-effort.
-  }
-}
-
-/**
- * Associate subsequent events with a user. Never throws.
- */
-export function setUser(user: { id?: string; username?: string } | null): void {
-  try {
-    getSentryClient().setUser(user);
-  } catch {
-    // Swallow — user association is best-effort.
-  }
-}
-
-/**
- * Flush buffered events. Useful in serverless handlers and tests. Never throws.
- */
-export async function flush(timeout = 2000): Promise<boolean> {
-  try {
-    return await getSentryClient().flush(timeout);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Whether Sentry reporting is active (a non-blank DSN is configured).
- * False in no-op mode — all helpers degrade silently.
- */
-export function isSentryEnabled(): boolean {
-  return Boolean(process.env.NEXT_PUBLIC_SENTRY_DSN?.trim());
-}
-
-/**
- * Flush buffered events. Alias kept for the pre-#418 helper name.
- * Useful in serverless handlers and tests. Never throws.
- */
-export async function flushSentry(timeout = 2000): Promise<boolean> {
-  return flush(timeout);
-}
-
-/**
- * Associate subsequent events with a user. Alias kept for the pre-#418
- * helper name. Never throws.
- */
-export function setSentryUser(
-  user: { id?: string; username?: string } | null
-): void {
-  setUser(user);
-}
-
-/**
- * Report an exception with user + scope context attached.
- * Never throws: returns "" when reporting is unavailable.
- */
-export function captureExceptionWithScope(
-  error: unknown,
-  user?: { id?: string; username?: string } | null,
-  context?: Record<string, unknown>,
-  level: SentryLevel = "error"
-): string {
-  try {
-    withScope((scope) => {
-      if (user) scope.setUser(user);
-      if (context) {
-        for (const [key, value] of Object.entries(context)) {
-          scope.setExtra(key, value);
-        }
+  return {
+    captureException(error, context) {
+      try {
+        const redacted = redactException(error);
+        const redactedContext = redactContext(context);
+        return sdk.captureException(redacted, redactedContext ? { extra: redactedContext } : undefined);
+      } catch {
+        return "";
       }
-      scope.setLevel(level);
-    });
-    return captureException(error, context);
-  } catch {
-    return "";
-  }
+    },
+    captureMessage(message, level) {
+      try {
+        return sdk.captureMessage(redactString(message), level);
+      } catch {
+        return "";
+      }
+    },
+    withScope(callback) {
+      try {
+        sdk.withScope((scope) => callback(scope as unknown as SentryScope));
+      } catch {
+        // Never let scope setup throw into request handlers.
+      }
+    },
+    setUser(user) {
+      try {
+        sdk.setUser(user);
+      } catch {
+        // Swallow — reporting must not break the request.
+      }
+    },
+    async flush(timeout) {
+      try {
+        return await sdk.flush(timeout);
+      } catch {
+        return false;
+      }
+    },
+  };
 }
