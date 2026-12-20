@@ -323,6 +323,9 @@ the operator will see so the right fix is applied first.
 | `rpc_timeout` | RPC node overloaded or network latency | Increase `CONTRACT_SYNC_MIN_INTERVAL_MS`; consider a different RPC endpoint. |
 | `rpc_auth_error` (401/403) | Private RPC endpoint requires auth credentials in URL | Embed credentials or use a public RPC endpoint. |
 | `cursor_gap` | RPC node does not hold the ledger range the cursor points to | Reset the cursor via the SQL snippet in `docs/MAINTAINER_WORKFLOW.md §5`. |
+| `contract_not_found` | The configured contract is not deployed on the RPC network | Verify `SOROBAN_CONTRACT_ID` and that it is deployed on the same network as `SOROBAN_RPC_URL`. |
+| `decode_error` | The RPC response or contract return value could not be decoded | Confirm the RPC response and deployed contract ABI match the dashboard version. |
+| `rpc_error` | An unclassified RPC/contract failure | Inspect the returned `errors` message and RPC logs; do not treat it as a successful sync. |
 | Lag status `never_succeeded` shortly after deploy | All of the above, or `CONTRACT_SYNC_LAG_THRESHOLD_MS` too tight | Let a sync complete, or increase the lag threshold for new deployments. |
 | Sync succeeds but username stays stale | Conflict: a different user already holds the new GitHub handle | Logged as `contract_sync_username_conflict`; resolve by clearing the conflict manually. |
 | `network_config_mismatch_detected` in audit log | Horizon URL and Soroban RPC URL are on different networks | Follow the [Network switching checklist](./ENVIRONMENT.md#network-switching-checklist). |
@@ -367,3 +370,7 @@ Any deviation maps to a row in the failure table above. Fix the root cause
 before scheduling automated sync runs — a misconfigured scheduler that retries
 every minute with an `rpc_auth_error` creates 1440 audit log entries per day
 and consumes the lag-alert quota without useful signal.
+
+Contract sync results expose the stable `failureMode` codes above separately
+from the raw `errors` message. The raw message is intended for diagnosis;
+classification may not identify every provider-specific failure.

@@ -14,15 +14,16 @@ export type ContractSyncStatus = "ok" | "error" | "skipped";
 /**
  * Stable, operator-facing failure modes for contract sync.
  *
- * These codes are documented in `docs/contract-sync-failure-modes.md` and
- * surfaced verbatim in `ContractSyncResult.errors` so operators can map a
- * failure to a safe action without guessing. Do not rename without updating
- * the docs and tests.
+ * These codes are documented in `docs/SETUP.md` and surfaced as
+ * `ContractSyncResult.failureMode` alongside the raw error messages. Do not
+ * rename without updating the docs and tests.
  */
 export type ContractSyncFailureMode =
   | "rpc_timeout"
   | "rpc_auth_error"
   | "cursor_gap"
+  | "contract_not_found"
+  | "decode_error"
   | "contract_not_configured"
   | "rpc_error";
 
@@ -94,6 +95,17 @@ export function classifyContractSyncError(error: unknown): ContractSyncFailureMo
     lower.includes("ledger range")
   ) {
     return "cursor_gap";
+  }
+
+  if (
+    /\bcontract\b.{0,80}\b(?:not found|does not exist|unknown)\b/.test(lower) ||
+    /\b(?:not found|does not exist|unknown)\b.{0,80}\bcontract\b/.test(lower)
+  ) {
+    return "contract_not_found";
+  }
+
+  if (/\b(?:decode|decoding|decoded|deserialize|deserialization|xdr)\b/.test(lower)) {
+    return "decode_error";
   }
 
   return "rpc_error";
@@ -401,10 +413,13 @@ const DEFAULT_ALERT_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 const ALERT_TIMEOUT_MS = 5_000;
 
 function readThresholdMs(envVar: string, fallback: number): number {
-  const parsed = Number.parseInt(process.env[envVar] ?? "", 10);
+  const raw = process.env[envVar]?.trim();
   // Missing or invalid configuration falls back to the documented default so
   // a typo can never disable lag detection or open a zero-length window.
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+  if (!raw || !/^\d+$/.test(raw)) return fallback;
+
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
 /** Configured lag threshold (ms). Invalid values fall back to 15 minutes. */

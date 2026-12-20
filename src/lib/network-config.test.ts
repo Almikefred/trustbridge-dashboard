@@ -6,6 +6,10 @@ import {
   classifyHorizonNetwork,
   classifySorobanNetwork,
   getNetworkConfig,
+  resolveHorizonUrl,
+  resolveSorobanNetworkPassphrase,
+  resolveSorobanRpcUrl,
+  STELLAR_NETWORK_PASSPHRASES,
 } from "@/lib/network-config";
 
 describe("classifyHorizonNetwork", () => {
@@ -256,5 +260,86 @@ describe("getNetworkConfig — action alignment surfacing", () => {
     expect(config.actionAlignment.expected.assetIssuer).toBe(
       ACTION_DEFAULTS.assetIssuer
     );
+  });
+});
+
+describe("endpoint and passphrase resolvers", () => {
+  const ORIGINAL_ENV = { ...process.env };
+
+  beforeEach(() => {
+    delete process.env.NEXT_PUBLIC_HORIZON_URL;
+    delete process.env.SOROBAN_RPC_URL;
+    delete process.env.SOROBAN_NETWORK_PASSPHRASE;
+  });
+
+  afterEach(() => {
+    process.env = { ...ORIGINAL_ENV };
+  });
+
+  describe("resolveHorizonUrl", () => {
+    it("defaults to the trustbridge-action (pubnet) Horizon URL", () => {
+      expect(resolveHorizonUrl()).toBe(ACTION_DEFAULTS.horizonUrl);
+      expect(classifyHorizonNetwork(resolveHorizonUrl())).toBe("mainnet");
+    });
+
+    it("uses a trimmed NEXT_PUBLIC_HORIZON_URL override", () => {
+      process.env.NEXT_PUBLIC_HORIZON_URL = "  https://horizon-testnet.stellar.org  ";
+      expect(resolveHorizonUrl()).toBe("https://horizon-testnet.stellar.org");
+    });
+
+    it("falls back to the default for a blank override", () => {
+      process.env.NEXT_PUBLIC_HORIZON_URL = "   ";
+      expect(resolveHorizonUrl()).toBe(ACTION_DEFAULTS.horizonUrl);
+    });
+  });
+
+  describe("resolveSorobanRpcUrl", () => {
+    it("defaults to the testnet Soroban RPC", () => {
+      expect(resolveSorobanRpcUrl()).toBe("https://soroban-testnet.stellar.org");
+    });
+
+    it("uses a trimmed SOROBAN_RPC_URL override", () => {
+      process.env.SOROBAN_RPC_URL = " https://mainnet.sorobanrpc.com ";
+      expect(resolveSorobanRpcUrl()).toBe("https://mainnet.sorobanrpc.com");
+    });
+
+    it("falls back to the default for a blank override", () => {
+      process.env.SOROBAN_RPC_URL = "";
+      expect(resolveSorobanRpcUrl()).toBe("https://soroban-testnet.stellar.org");
+    });
+  });
+
+  describe("resolveSorobanNetworkPassphrase", () => {
+    it("derives the pubnet passphrase from the default (pubnet) Horizon", () => {
+      expect(resolveSorobanNetworkPassphrase()).toBe(STELLAR_NETWORK_PASSPHRASES.pubnet);
+    });
+
+    it("derives the testnet passphrase from a testnet Horizon", () => {
+      process.env.NEXT_PUBLIC_HORIZON_URL = "https://horizon-testnet.stellar.org";
+      expect(resolveSorobanNetworkPassphrase()).toBe(STELLAR_NETWORK_PASSPHRASES.testnet);
+    });
+
+    it("derives the futurenet passphrase from a futurenet Horizon", () => {
+      process.env.NEXT_PUBLIC_HORIZON_URL = "https://horizon-futurenet.stellar.org";
+      expect(resolveSorobanNetworkPassphrase()).toBe(STELLAR_NETWORK_PASSPHRASES.futurenet);
+    });
+
+    it("uses the testnet passphrase for a custom Horizon", () => {
+      process.env.NEXT_PUBLIC_HORIZON_URL = "https://horizon.example.com";
+      expect(resolveSorobanNetworkPassphrase()).toBe(STELLAR_NETWORK_PASSPHRASES.testnet);
+    });
+
+    it("prefers a trimmed explicit SOROBAN_NETWORK_PASSPHRASE", () => {
+      process.env.NEXT_PUBLIC_HORIZON_URL = "https://horizon-testnet.stellar.org";
+      process.env.SOROBAN_NETWORK_PASSPHRASE = `  ${STELLAR_NETWORK_PASSPHRASES.futurenet}  `;
+      expect(resolveSorobanNetworkPassphrase()).toBe(STELLAR_NETWORK_PASSPHRASES.futurenet);
+    });
+
+    it("matches the stellar-sdk Networks constants", async () => {
+      const { Networks } = await import("stellar-sdk");
+      expect(STELLAR_NETWORK_PASSPHRASES.pubnet).toBe(Networks.PUBLIC);
+      expect(STELLAR_NETWORK_PASSPHRASES.testnet).toBe(Networks.TESTNET);
+      expect(STELLAR_NETWORK_PASSPHRASES.futurenet).toBe(Networks.FUTURENET);
+    });
   });
 });

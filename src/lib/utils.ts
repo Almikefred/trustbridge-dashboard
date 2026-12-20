@@ -46,7 +46,8 @@ export function clampPercent(value: number): number {
 }
 
 export function calculatePercent(part: number, total: number): number {
-  return total <= 0 ? 0 : clampPercent((part / total) * 100);
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total <= 0) return 0;
+  return clampPercent((part / total) * 100);
 }
 
 export function formatGithubHandle(username: string): string {

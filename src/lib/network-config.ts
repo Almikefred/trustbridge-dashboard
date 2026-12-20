@@ -12,6 +12,13 @@ import type { ActionAlignment, NetworkConfig, StellarNetwork } from "@/types";
 
 const DEFAULT_SOROBAN_RPC_URL = "https://soroban-testnet.stellar.org";
 
+/** Canonical Stellar network passphrases (match `Networks` in stellar-sdk). */
+export const STELLAR_NETWORK_PASSPHRASES = {
+  pubnet: "Public Global Stellar Network ; September 2015",
+  testnet: "Test SDF Network ; September 2015",
+  futurenet: "Test SDF Future Network ; October 2022",
+} as const;
+
 /**
  * Resolve the Horizon URL exactly as `getHorizonServer()` does in
  * `src/lib/horizon.ts` — kept in sync deliberately rather than imported,
@@ -29,15 +36,22 @@ export function resolveSorobanRpcUrl(): string {
 
 /**
  * Resolves Soroban network passphrase. Returns SOROBAN_NETWORK_PASSPHRASE if explicitly set,
- * otherwise derives default from Horizon config (mainnet -> Public Global Stellar Network, testnet -> Test SDF Network).
+ * otherwise derives the default from the Horizon URL: mainnet -> pubnet passphrase,
+ * futurenet -> futurenet passphrase, anything else -> testnet passphrase.
+ * A passphrase that contradicts the configured endpoints is rejected at boot by
+ * `validateEnv()` (`ENV_PASSPHRASE_NETWORK_MISMATCH`).
  */
 export function resolveSorobanNetworkPassphrase(): string {
   const explicit = process.env.SOROBAN_NETWORK_PASSPHRASE?.trim();
   if (explicit) return explicit;
-  const horizonNetwork = classifyHorizonNetwork(resolveHorizonUrl());
-  return horizonNetwork === "mainnet"
-    ? "Public Global Stellar Network ; September 2015"
-    : "Test SDF Network ; September 2015";
+  const horizonUrl = resolveHorizonUrl();
+  if (classifyHorizonNetwork(horizonUrl) === "mainnet") {
+    return STELLAR_NETWORK_PASSPHRASES.pubnet;
+  }
+  if (safeHostname(horizonUrl) === "horizon-futurenet.stellar.org") {
+    return STELLAR_NETWORK_PASSPHRASES.futurenet;
+  }
+  return STELLAR_NETWORK_PASSPHRASES.testnet;
 }
 
 /** Classify a Horizon URL by hostname. Unknown hosts are "custom". */

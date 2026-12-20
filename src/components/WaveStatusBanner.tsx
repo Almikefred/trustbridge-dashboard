@@ -5,6 +5,8 @@ import type { WavePublicOverallStatus, WavePublicStatus } from "@/lib/wave-statu
 interface WaveStatusBannerProps {
   /** Full wave status payload from `GET /api/wave-status`. */
   status: WavePublicStatus;
+  /** Hide the healthy state; set to false on surfaces that should show it. */
+  hideWhenOk?: boolean;
   /** Extra class names for the wrapper element. */
   className?: string;
 }
@@ -67,8 +69,11 @@ const OVERALL_LABEL: Record<WavePublicOverallStatus, string> = {
  */
 export function WaveStatusBanner({
   status,
+  hideWhenOk = true,
   className = "",
 }: WaveStatusBannerProps) {
+  if (hideWhenOk && status.overallStatus === "ok") return null;
+
   const { wrapper, icon } = bannerStyles(status.overallStatus);
 
   const fmt = (iso: string | null) => {

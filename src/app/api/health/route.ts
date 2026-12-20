@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 
 import { publicOptionsResponse, withPublicCors } from "@/lib/public-cors";
-import { runHealthChecks } from "@/lib/health";
+import { healthStatusCode, runHealthChecks } from "@/lib/health";
 export type { HealthStatus, HealthResponse } from "@/lib/health";
 
 export const runtime = "nodejs";
@@ -20,14 +20,25 @@ export const dynamic = "force-dynamic";
  * Deep readiness (including the Soroban outbox lag probe) is opt-in via
  * `?deep=1`. It is NOT authz-gated: it only adds outbox backlog counts and
  * ages, and is never cached. Shallow requests keep the public, cacheable
- * contract.
+ * contract. `ok` and `degraded` responses are HTTP 200; `error` and an
+ * unhandled probe failure are HTTP 503 so load balancers can remove an
+ * unhealthy instance from rotation.
  */
 export async function GET(request: Request) {
   const deep = new URL(request.url).searchParams.get("deep") === "1";
 
-  let body;
+  let body:
+    | Awaited<ReturnType<typeof runHealthChecks>>
+    | {
+        status: "unavailable";
+        checks: never[];
+        timestamp: string;
+        error: string;
+      };
+  let statusCode: number;
   try {
     body = await runHealthChecks({ deep });
+    statusCode = healthStatusCode(body.status);
   } catch (error) {
     // Never let a probe failure surface as an unhandled 500 — the panel
     // renders this as an "unavailable" state instead of crashing.
@@ -37,6 +48,7 @@ export async function GET(request: Request) {
       timestamp: new Date().toISOString(),
       error: error instanceof Error ? error.message : "Health check failed",
     };
+    statusCode = healthStatusCode("error");
   }
 
   // Deep responses are authz-gated and must never be cached by shared caches.
@@ -46,7 +58,7 @@ export async function GET(request: Request) {
 
   return withPublicCors(
     NextResponse.json(body, {
-      status: 200,
+      status: statusCode,
       headers: {
         "Cache-Control": cacheControl,
       },

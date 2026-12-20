@@ -52,12 +52,17 @@ vi.mock("stellar-sdk", () => ({
 import { recordAuditLog } from "@/lib/audit";
 import { prisma } from "@/lib/prisma";
 import {
+  classifyContractSyncError,
   evaluateContractSyncLag,
   getContractSyncAlertMetrics,
+  getContractSyncStallThresholdMs,
   getContractSyncLagState,
   getContractSyncLagThresholdMs,
   getContractSyncHealth,
+  getLastContractSyncResult,
+  parseContractRegistrations,
   resetContractSyncState,
+  runContractSync,
   syncContractToPostgres,
 } from "@/lib/contract-sync";
 
@@ -107,13 +112,14 @@ describe("contract-sync", () => {
   it("runs a sync, records an audit log, and updates health on success", async () => {
     process.env.SOROBAN_CONTRACT_ID = "CABC123";
 
-    const result = await syncContractToPostgres();
+    const result = await runContractSync();
 
     expect(result.status).toBe("ok");
     expect(result.synced).toBe(0);
     expect(recordAuditLog).toHaveBeenCalledWith(
       expect.objectContaining({ action: "contract.sync" })
     );
+    expect(getLastContractSyncResult()).toEqual(result);
     expect(getContractSyncHealth()).toEqual(result);
   });
 
@@ -134,6 +140,28 @@ describe("contract-sync", () => {
       })
     );
     expect(getContractSyncHealth()?.status).toBe("error");
+  });
+
+  it("returns and stores a stable failure when the contract is not configured", async () => {
+    const result = await runContractSync();
+
+    expect(result).toMatchObject({
+      status: "error",
+      failureMode: "contract_not_configured",
+    });
+    expect(getLastContractSyncResult()).toEqual(result);
+  });
+
+  it("classifies an RPC timeout during runContractSync", async () => {
+    process.env.SOROBAN_CONTRACT_ID = "CABC123";
+    mockContractCall.mockImplementation(() => {
+      throw new Error("RPC request timed out");
+    });
+
+    const result = await runContractSync();
+
+    expect(result).toMatchObject({ status: "error", failureMode: "rpc_timeout" });
+    expect(getLastContractSyncResult()).toEqual(result);
   });
 
   it("rate-limits back-to-back triggers instead of re-hitting Soroban", async () => {
@@ -313,6 +341,55 @@ describe("contract-sync", () => {
   // ------------------------------------------------------------------
   // Registration parsing edge cases
   // ------------------------------------------------------------------
+
+  describe("error classification", () => {
+    it.each([
+      [new Error("RPC request timed out"), "rpc_timeout"],
+      [new Error("Contract not found on ledger"), "contract_not_found"],
+      [new Error("Failed to decode contract return XDR"), "decode_error"],
+      [new Error("Unexpected host failure"), "rpc_error"],
+      [null, "rpc_error"],
+    ] as const)("classifies %s as %s", (error, failureMode) => {
+      expect(classifyContractSyncError(error)).toBe(failureMode);
+    });
+  });
+
+  describe("registration parser", () => {
+    it("keeps valid rows and skips malformed registration rows", () => {
+      expect(
+        parseContractRegistrations([
+          ["GVALID", "alice"],
+          null,
+          ["GNO_USERNAME"],
+          ["", "empty-address"],
+          ["GNO_USERNAME", ""],
+          ["GTOO_MANY_FIELDS", "bob", "extra"],
+          { stellarAddress: "GOBJECT", githubUsername: "carol" },
+        ])
+      ).toEqual([{ stellarAddress: "GVALID", githubUsername: "alice" }]);
+    });
+
+    it("returns no rows for a non-array contract value", () => {
+      expect(parseContractRegistrations({ unexpected: true })).toEqual([]);
+    });
+  });
+
+  describe("stall-threshold environment parsing", () => {
+    it("uses a positive integer override", () => {
+      process.env.CONTRACT_SYNC_STALL_THRESHOLD_MS = "420000";
+
+      expect(getContractSyncStallThresholdMs()).toBe(420_000);
+    });
+
+    it.each(["", "0", "-5", "420000ms", "1e6", "not-a-number"])(
+      "falls back to the documented default for invalid value %j",
+      (value) => {
+        process.env.CONTRACT_SYNC_STALL_THRESHOLD_MS = value;
+
+        expect(getContractSyncStallThresholdMs()).toBe(60 * 60 * 1000);
+      }
+    );
+  });
 
   describe("registration parsing edge cases", () => {
     it("ignores a null contract payload without throwing", async () => {

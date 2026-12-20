@@ -89,6 +89,31 @@ export async function getSorobanEventTimeline(): Promise<SorobanEventTimelineRes
 }
 
 /**
+ * Typed error surfaced by `simulateContractReadString` so callers can
+ * distinguish RPC/simulation failures from a legitimate empty read instead of
+ * silently receiving `undefined`.
+ */
+export class SorobanReadError extends Error {
+  readonly code: SorobanReadErrorCode;
+
+  constructor(code: SorobanReadErrorCode, message: string, options?: { cause?: unknown }) {
+    super(message);
+    this.name = "SorobanReadError";
+    this.code = code;
+    if (options?.cause !== undefined) {
+      (this as { cause?: unknown }).cause = options.cause;
+    }
+  }
+}
+
+export type SorobanReadErrorCode =
+  | "MISSING_CONTRACT_ID"
+  | "SIMULATION_ERROR"
+  | "MISSING_RETURN_VALUE"
+  | "NON_STRING_RESULT"
+  | "RPC_ERROR";
+
+/**
  * Reads a Soroban contract function via RPC `simulateTransaction` instead of
  * relying on direct ledger-entry reads. Simulation is the supported read path
  * for Soroban contracts: it executes the invocation against the current ledger
@@ -144,19 +169,90 @@ export async function simulateContractRead<T = unknown>(
 /**
  * Convenience wrapper that reads a contract function and normalizes the
  * decoded value to a string, matching the shape used by the event timeline.
+ *
+ * Unlike `simulateContractRead`, this surfaces a typed `SorobanReadError` on
+ * RPC/simulation failures, timeouts, wrong network passphrases, and non-string
+ * results so contract sync never reports success with empty data.
  */
 export async function simulateContractReadString(
   contractId: string,
   method: string,
   args: unknown[] = []
-): Promise<string | null> {
-  const value = await simulateContractRead(contractId, method, args);
+): Promise<string> {
+  const trimmedContractId = contractId?.trim();
 
-  if (value === null || value === undefined) {
-    return null;
+  if (!trimmedContractId) {
+    throw new SorobanReadError(
+      "MISSING_CONTRACT_ID",
+      "Soroban contract id is required to simulate a read"
+    );
   }
 
-  return typeof value === "string" ? value : JSON.stringify(value);
+  let simulation: Awaited<ReturnType<rpc.Server["simulateTransaction"]>>;
+
+  try {
+    const server = new rpc.Server(getSorobanRpcUrl());
+    const account = new Account(SIMULATE_SOURCE_ACCOUNT, "0");
+    const contract = new Contract(trimmedContractId);
+
+    const transaction = new TransactionBuilder(account, {
+      fee: SIMULATE_FEE,
+      networkPassphrase: getSorobanNetworkPassphrase(),
+    })
+      .addOperation(
+        contract.call(method, ...args.map((arg) => nativeToScVal(arg as never)))
+      )
+      .setTimeout(0)
+      .build();
+
+    simulation = await server.simulateTransaction(transaction);
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unknown Soroban RPC error";
+    throw new SorobanReadError(
+      "RPC_ERROR",
+      `Soroban RPC error: ${message}`,
+      { cause: error }
+    );
+  }
+
+  if (rpc.Api.isSimulationError(simulation)) {
+    throw new SorobanReadError(
+      "SIMULATION_ERROR",
+      `Soroban simulation error: ${simulation.error}`
+    );
+  }
+
+  const returnValue = simulation.result?.retval;
+
+  if (returnValue === undefined) {
+    throw new SorobanReadError(
+      "MISSING_RETURN_VALUE",
+      "Soroban simulation returned no value"
+    );
+  }
+
+  let native: unknown;
+  try {
+    native = scValToNative(returnValue);
+  } catch (error) {
+    const message =
+      error instanceof Error ? error.message : "Unknown decode error";
+    throw new SorobanReadError(
+      "NON_STRING_RESULT",
+      `Soroban result could not be decoded: ${message}`,
+      { cause: error }
+    );
+  }
+
+  if (typeof native !== "string") {
+    throw new SorobanReadError(
+      "NON_STRING_RESULT",
+      `Soroban result is not a string (received ${native === null ? "null" : typeof native})`
+    );
+  }
+
+  return native;
 }
 
 // Re-exported so contract-sync can build XDR arguments without importing the

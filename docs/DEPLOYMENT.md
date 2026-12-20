@@ -59,9 +59,18 @@ that specific role is down — not that the whole deployment is broken.
 
 | Process | Liveness | Readiness | Interval | Failing probe means |
 |---------|----------|-----------|----------|---------------------|
-| **web** | `GET /api/health` → `200` | `GET /api/health` → `200` and DB reachable | 30s | Web is down or DB unreachable; users see errors |
+| **web** | Process/port check (no dependency check) | `GET /api/health` → `200` (`ok` or `degraded`); `503` (`error` or probe failure) | 30s | Web is down or the database is unreachable; users see errors |
 | **outbox worker** | Process alive (supervisor heartbeat) | Last successful poll within `OUTBOX_POLL_INTERVAL_MS × 3` | 30s | Outbox backlog grows; Wave sync stalls |
 | **cron / export** | Timer registered (systemd/`vercel cron`) | Last run completed within 2× schedule interval | per schedule | Scheduled exports missed; export lock may be stale |
+
+Configure load balancers to treat **HTTP 503** as unready and remove the web
+instance from rotation. `/api/health` returns 200 for both `ok` and `degraded`
+states, so a reachable instance with a Horizon, RPC, queue, or outbox
+degradation remains in rotation while the response identifies the affected
+check. The outbox check is included only with `?deep=1`; lag and query failures
+are reported as degraded, so monitor those signals separately. Use a separate
+process/port probe for liveness; do not use this dependency-aware endpoint as
+a restart trigger.
 
 For the outbox worker, readiness is derived from cursor lag: if the newest
 pending outbox row is older than three poll intervals, the worker is not
@@ -440,10 +449,15 @@ Optional: **`MAINTENANCE_MESSAGE`** overrides the banner / 503 body text.
 | Every page | Amber banner at the top (`src/components/MaintenanceBanner.tsx`) |
 | `GET` / `HEAD` on any route | Unchanged — **reads stay up** |
 | `POST` / `PUT` / `PATCH` / `DELETE` under `/api/*` | `503` `{ "error": "maintenance_mode" }` with `Retry-After: 120`, from `src/middleware.ts` |
-| `GET /api/health` | Still `200` — probes and uptime checks are unaffected |
+| `/api/health` and `/api/health/*` | Bypasses the maintenance middleware; the health route returns `200` for `ok`/`degraded` and `503` for `error` or an unhandled probe failure |
 | `/api/auth/*` | Exempt — sign-in keeps working |
 | `/api/check` | Exempt — a pure Horizon read (POST only to keep the address out of logs); the registration page keeps validating addresses |
 | `/api/webhooks/*` | Exempt — GitHub / trustbridge-action deliveries are **not** dropped; they land and are processed normally |
+
+Bypass matching is segment-aware: only an exact prefix path or a path below
+that prefix (for example, `/api/health` or `/api/health/live`) is exempt.
+Lookalike paths such as `/api/healthz-evil` are not exempt, and mutating
+requests to them receive the maintenance `503`.
 
 ### Caveats to handle separately
 

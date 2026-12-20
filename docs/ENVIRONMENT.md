@@ -254,6 +254,64 @@ Deployments that override any of these in their environment keep their override 
 
 ---
 
+## Asset and reserve resolution (`src/lib/constants.ts`)
+
+The four functions below are the **runtime** resolution path for asset and
+reserve configuration. Each reads its environment variable at call time, so
+tests that set `process.env` after import see the new value. The module-level
+constants (`DEFAULT_ASSET`, `MIN_XLM_BALANCE`, `BASE_RESERVE_XLM`) are
+captured once at module-load time and reflect whatever the environment was at
+startup.
+
+### `resolveAssetCode()`
+
+Reads `NEXT_PUBLIC_DEFAULT_ASSET_CODE`, trims whitespace, and uppercases the
+result. Falls back to `ACTION_DEFAULTS.assetCode` (`"USDC"`) when the variable
+is absent or empty.
+
+**Validation rules (enforced at call time):**
+- Result is always a non-empty uppercase string.
+- A lowercase input (e.g. `"usdc"`) is normalised to `"USDC"`.
+
+### `resolveAssetIssuer()`
+
+Reads `NEXT_PUBLIC_DEFAULT_ASSET_ISSUER`, trims whitespace. Falls back to
+`ACTION_DEFAULTS.assetIssuer` (Circle USDC mainnet) when absent or empty.
+
+**Validation rules:**
+- Result is trimmed but **not** uppercased — G-addresses are base32 and their
+  casing matters for StrKey checksum validation.
+- Confirm any replacement with `StrKey.isValidEd25519PublicKey` before
+  deploying; a checksum-invalid issuer causes every trustline check to fail.
+
+### `resolveMinXlmBalance()`
+
+Reads `NEXT_PUBLIC_MIN_XLM_BALANCE`, parses it with `Number()`. Falls back to
+`ACTION_DEFAULTS.minXlmReserve` (`1.5`) when the value is absent, non-numeric
+(`Number(value)` is not finite), or negative (< 0).
+
+**Validation rules (enforced at call time):**
+| Input | Resolved value |
+|-------|---------------|
+| Absent / unset | `1.5` (Action default) |
+| `"2.5"` | `2.5` |
+| `"0"` or `""` | `0` (zero minimum is a valid override) |
+| `"-1"` | `1.5` (falls back — negative is not allowed) |
+| `"not-a-number"` | `1.5` (falls back — `Number("not-a-number")` is `NaN`) |
+
+### `DEFAULT_ASSET`
+
+Module-level constant capturing `{ code: resolveAssetCode(), issuer: resolveAssetIssuer() }` at import time. Used by the `/api/check` route and the trustline URL builders as the default asset when neither `asset_code` nor `asset_issuer` is provided in the request body.
+
+### `BASE_RESERVE_XLM`
+
+Parsed from `NEXT_PUBLIC_BASE_RESERVE_XLM` at module load. Defaults to `0.5`.
+Falls back to `0.5` when the value is absent, non-numeric, or negative. Used
+by `computeSpendableXlmBalance` to calculate the minimum reserve for each
+account subentry.
+
+---
+
 ## Optional variables
 
 ### `FREEZE_WINDOW_ENABLED`
@@ -455,7 +513,11 @@ Soroban RPC endpoint used to fetch contract events for the timeline panel. Defau
 
 ### `SOROBAN_NETWORK_PASSPHRASE`
 
-Optional network passphrase used when signing Soroban transactions. Defaults to `Networks.TESTNET` (`"Test SDF Network ; September 2015"`) in `src/lib/contract-sync.ts` and `src/lib/network-config.ts`. Set it to `"Public Global Stellar Network ; September 2015"` whenever `SOROBAN_RPC_URL` points at mainnet; leaving the testnet default produces signatures that the mainnet network rejects even when both URLs classify correctly.
+Optional network passphrase used when signing Soroban transactions. When unset, `resolveSorobanNetworkPassphrase()` in `src/lib/network-config.ts` derives it from `NEXT_PUBLIC_HORIZON_URL`: the pubnet passphrase (`"Public Global Stellar Network ; September 2015"`) for `horizon.stellar.org`, the futurenet passphrase (`"Test SDF Future Network ; October 2022"`) for `horizon-futurenet.stellar.org`, and the testnet passphrase (`"Test SDF Network ; September 2015"`) otherwise. `src/lib/contract-sync.ts` still defaults to `Networks.TESTNET`, so set it explicitly whenever `SOROBAN_RPC_URL` points at mainnet.
+
+`validateEnv()` rejects a passphrase that names a different network than the configured endpoints (Soroban RPC first, Horizon as fallback) with `ENV_PASSPHRASE_NETWORK_MISMATCH` — such a configuration would sign registrations for the wrong network. Custom passphrases (e.g. a standalone network) and unrecognized endpoint hosts are not checked.
+
+Pubnet endpoints must use `https://`: a plain-`http://` `NEXT_PUBLIC_HORIZON_URL` or `SOROBAN_RPC_URL` that points at pubnet fails boot with `ENV_INSECURE_PUBNET_URL`. Testnet, futurenet and local endpoints may still use `http://`.
 
 ### `SOROBAN_OUTBOX_INTERVAL_MS`
 
@@ -565,7 +627,9 @@ for the reason codes and where the value is exposed.
 
 Age of contract-sync progress (or of the frozen Soroban RPC cursor) that is
 reported as **stalled**. Non-positive or invalid values fall back to the
-default. Defaults to `3600000` (60 minutes).
+default. The value must be a positive base-10 integer in milliseconds; strings
+with suffixes, decimals, or exponent notation are invalid. Defaults to
+`3600000` (60 minutes).
 
 ### `CONTRACT_SYNC_ALERT_WEBHOOK_URL`
 

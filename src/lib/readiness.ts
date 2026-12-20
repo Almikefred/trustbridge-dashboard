@@ -110,9 +110,16 @@ export const READINESS_ACTION_PARITY_TABLE = [
 
 
 
+const DECIMAL_BALANCE_RE = /^\s*-?\d+(\.\d+)?\s*$/;
+
+/**
+ * Parse a Horizon decimal balance string. Anything that is not a plain decimal
+ * (empty, `NaN`, `Infinity`, `12abc`, hex, exponent) is treated as 0 rather than
+ * partially parsed, so a malformed value can never inflate readiness.
+ */
 export function parseXlmBalance(xlmBalance: string): number {
-  const parsed = Number.parseFloat(xlmBalance ?? "0");
-  return Number.isFinite(parsed) ? parsed : 0;
+  if (typeof xlmBalance !== "string" || !DECIMAL_BALANCE_RE.test(xlmBalance)) return 0;
+  return Number(xlmBalance);
 }
 
 export interface SpendableBalanceOptions {
@@ -244,7 +251,9 @@ export function getHorizonErrorMessage(error: unknown): string {
 
 export function isAccountNotFoundError(message: string): boolean {
   const normalized = message.toLowerCase();
-  return message.includes("404") || normalized.includes("not found");
+  // Match 404 as a whole token so e.g. "timed out after 14040ms" is not
+  // mistaken for a missing account (which would be cached as unfunded).
+  return /\b404\b/.test(message) || normalized.includes("not found");
 }
 
 export function buildNotFoundCheckResult(): HorizonCheckResult {

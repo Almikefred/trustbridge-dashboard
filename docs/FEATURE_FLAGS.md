@@ -282,6 +282,21 @@ revert as soon as the underlying issue is understood. Because the flag is not
 `risky`, a DB outage will **not** keep it off — the env override is the
 reliable kill path during a DB incident.
 
+### Wave status endpoint and banner
+
+`GET /api/wave-status` is a public, read-only status endpoint; it does not
+change freeze or sync state. Successful responses use
+`Cache-Control: public, max-age=15, stale-while-revalidate=30` and are limited
+to 60 requests per minute per IP. A limited request returns `429` with
+`RATE_LIMIT_EXCEEDED` and is not cacheable. Use the existing maintainer
+feature-flags API or deployment environment to change freeze configuration;
+do not use the status endpoint as a control surface.
+
+`WaveStatusBanner` announces visible states through a polite `role="status"`
+region. A healthy (`ok`) banner is hidden by default so it does not occupy
+layout space; set `hideWhenOk={false}` only on surfaces that need to display
+the all-clear state. Frozen, degraded, and combined states remain visible.
+
 ---
 
 ## The flags

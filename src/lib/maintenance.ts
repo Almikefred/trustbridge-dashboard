@@ -6,7 +6,8 @@
  *   - mutating API requests (POST/PUT/PATCH/DELETE) get a 503 from the
  *     middleware, except for the bypass prefixes below
  *   - reads (GET/HEAD) keep working
- *   - GET /api/health keeps returning 200 (see docs/DEPLOYMENT.md)
+ *   - /api/health bypasses the maintenance middleware; its own dependency
+ *     status may return 503 when the service is unhealthy
  *
  * The kill switch is the `MAINTENANCE` env var. It is intentionally env-only so
  * a broken database can never lock maintainers out of turning it back off. The

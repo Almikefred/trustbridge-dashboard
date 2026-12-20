@@ -8,6 +8,7 @@ vi.mock("@/lib/prisma", () => ({
       updateMany: vi.fn(),
       update: vi.fn(),
       create: vi.fn(),
+      count: vi.fn(),
     },
   },
 }));
@@ -24,9 +25,16 @@ import { prisma } from "@/lib/prisma";
 import { mirrorRegistrationToSoroban } from "@/lib/soroban-register";
 import { recordAuditLog } from "@/lib/audit";
 import {
+  computeOutboxRetryDelayMs,
+  enqueueSorobanMirror,
+  getSorobanOutboxMetrics,
   listSorobanOutboxDeadLetters,
+  OUTBOX_RETRY_BASE_MS,
+  OUTBOX_RETRY_CEILING_MS,
+  OUTBOX_RETRY_FACTOR,
   processSorobanOutbox,
   replayFailedSorobanOutboxEntry,
+  tickSorobanOutboxWorker,
 } from "./soroban-outbox-worker";
 import {
   enqueueSorobanOutbox,
@@ -478,3 +486,183 @@ describe("Soroban Outbox Worker Concurrency & Leases (Issue #793)", () => {
   });
 });
 
+
+describe("computeOutboxRetryDelayMs (#885)", () => {
+  const atMax = () => 0.999999;
+
+  it("grows by OUTBOX_RETRY_FACTOR per attempt until it hits OUTBOX_RETRY_CEILING_MS", () => {
+    const delays = [1, 2, 3, 4, 5, 6, 10, 50].map((n) => computeOutboxRetryDelayMs(n, () => 1));
+    expect(delays).toEqual([
+      OUTBOX_RETRY_BASE_MS,
+      OUTBOX_RETRY_BASE_MS * OUTBOX_RETRY_FACTOR,
+      OUTBOX_RETRY_BASE_MS * OUTBOX_RETRY_FACTOR ** 2,
+      OUTBOX_RETRY_BASE_MS * OUTBOX_RETRY_FACTOR ** 3,
+      OUTBOX_RETRY_CEILING_MS,
+      OUTBOX_RETRY_CEILING_MS,
+      OUTBOX_RETRY_CEILING_MS,
+      OUTBOX_RETRY_CEILING_MS,
+    ]);
+  });
+
+  it("applies full jitter within [0, cap] and never exceeds the ceiling", () => {
+    expect(computeOutboxRetryDelayMs(3, () => 0)).toBe(0);
+    expect(computeOutboxRetryDelayMs(3, () => 0.5)).toBe(16_000);
+    for (let attempt = 1; attempt <= 20; attempt++) {
+      const delay = computeOutboxRetryDelayMs(attempt, atMax);
+      expect(delay).toBeGreaterThanOrEqual(0);
+      expect(delay).toBeLessThanOrEqual(OUTBOX_RETRY_CEILING_MS);
+      expect(Number.isInteger(delay)).toBe(true);
+    }
+  });
+
+  it("returns 0 when no attempt has been made yet", () => {
+    expect(computeOutboxRetryDelayMs(0, atMax)).toBe(0);
+    expect(computeOutboxRetryDelayMs(-1, atMax)).toBe(0);
+  });
+});
+
+describe("tickSorobanOutboxWorker / enqueueSorobanMirror (#885)", () => {
+  const payload = (n: number) => ({
+    githubUsername: `user${n}`,
+    stellarAddress: `G${n}`,
+    registrationId: `reg-${n}`,
+  });
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    // Drain anything left in the module-level queue by earlier tests.
+    vi.mocked(mirrorRegistrationToSoroban).mockResolvedValue({ success: true, txHash: "h", errors: [] } as never);
+    while ((await tickSorobanOutboxWorker()) !== null) {
+      /* drain */
+    }
+    vi.mocked(mirrorRegistrationToSoroban).mockReset();
+  });
+
+  it("returns null when there is nothing to process", async () => {
+    expect(await tickSorobanOutboxWorker()).toBeNull();
+    expect(mirrorRegistrationToSoroban).not.toHaveBeenCalled();
+  });
+
+  it("processes exactly one job per tick, in enqueue order", async () => {
+    vi.mocked(mirrorRegistrationToSoroban).mockResolvedValue({ success: true, txHash: "h", errors: [] } as never);
+    const first = enqueueSorobanMirror(payload(1));
+    const second = enqueueSorobanMirror(payload(2));
+
+    expect(await tickSorobanOutboxWorker()).toBe(first);
+    expect(mirrorRegistrationToSoroban).toHaveBeenCalledTimes(1);
+    expect(mirrorRegistrationToSoroban).toHaveBeenLastCalledWith(payload(1));
+
+    expect(await tickSorobanOutboxWorker()).toBe(second);
+    expect(mirrorRegistrationToSoroban).toHaveBeenLastCalledWith(payload(2));
+    expect(await tickSorobanOutboxWorker()).toBeNull();
+  });
+
+  it("leaves a job retryable when the submit throws or fails", async () => {
+    vi.mocked(mirrorRegistrationToSoroban)
+      .mockRejectedValueOnce(new Error("RPC timeout"))
+      .mockResolvedValueOnce({ success: false, error: { message: "tx_bad_seq" } } as never)
+      .mockResolvedValueOnce({ success: true, txHash: "h", errors: [] } as never);
+    const id = enqueueSorobanMirror(payload(3));
+
+    await expect(tickSorobanOutboxWorker()).resolves.toBe(id);
+    await expect(tickSorobanOutboxWorker()).resolves.toBe(id);
+    await expect(tickSorobanOutboxWorker()).resolves.toBe(id);
+    expect(mirrorRegistrationToSoroban).toHaveBeenCalledTimes(3);
+    expect(await tickSorobanOutboxWorker()).toBeNull();
+  });
+});
+
+describe("processSorobanOutbox leasing and retry (#885)", () => {
+  const row = (id: string, attempts = 0) => ({
+    id,
+    maintainerOrgId: "default",
+    action: "register",
+    payload: { stellarAddress: `G-${id}`, githubUsername: id, registrationId: `reg-${id}` },
+    status: "PENDING",
+    attempts,
+    maxAttempts: 5,
+    lastError: null,
+    nextAttemptAt: new Date(),
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(prisma.sorobanOutbox.findMany).mockReset();
+    vi.mocked(prisma.sorobanOutbox.updateMany).mockReset();
+    vi.mocked(prisma.sorobanOutbox.update).mockReset();
+    vi.mocked(mirrorRegistrationToSoroban).mockReset();
+  });
+
+  it("only delivers rows this worker successfully leased", async () => {
+    vi.mocked(prisma.sorobanOutbox.findMany).mockResolvedValueOnce([row("a"), row("b")] as never);
+    // "b" was claimed by another worker between findMany and our claim.
+    vi.mocked(prisma.sorobanOutbox.updateMany)
+      .mockResolvedValueOnce({ count: 1 })
+      .mockResolvedValueOnce({ count: 0 });
+    vi.mocked(mirrorRegistrationToSoroban).mockResolvedValue({ success: true, txHash: "h", errors: [] } as never);
+
+    const result = await processSorobanOutbox({ leaseMs: 30_000 });
+
+    expect(result).toEqual({ processedCount: 1, successCount: 1, failedCount: 0 });
+    expect(mirrorRegistrationToSoroban).toHaveBeenCalledTimes(1);
+    expect(mirrorRegistrationToSoroban).toHaveBeenCalledWith(
+      expect.objectContaining({ registrationId: "reg-a" })
+    );
+    expect(prisma.sorobanOutbox.update).toHaveBeenCalledTimes(1);
+    expect(prisma.sorobanOutbox.update).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { id: "a" } })
+    );
+  });
+
+  it("returns a thrown submit to PENDING with a backoff instead of failing it", async () => {
+    vi.mocked(prisma.sorobanOutbox.findMany).mockResolvedValueOnce([row("c", 1)] as never);
+    vi.mocked(prisma.sorobanOutbox.updateMany).mockResolvedValue({ count: 1 });
+    vi.mocked(mirrorRegistrationToSoroban).mockRejectedValueOnce(new Error("socket hang up"));
+
+    const before = Date.now();
+    const result = await processSorobanOutbox({ maxAttempts: 5, leaseMs: 30_000 });
+
+    expect(result).toEqual({ processedCount: 1, successCount: 0, failedCount: 0 });
+    const call = vi.mocked(prisma.sorobanOutbox.update).mock.calls[0][0];
+    expect(call.where).toEqual({ id: "c" });
+    expect(call.data).toMatchObject({ status: "PENDING", attempts: 2 });
+    expect(call.data.lastError).toContain("socket hang up");
+    const next = (call.data.nextAttemptAt as Date).getTime();
+    expect(next).toBeGreaterThanOrEqual(before);
+    expect(next).toBeLessThanOrEqual(Date.now() + OUTBOX_RETRY_BASE_MS * OUTBOX_RETRY_FACTOR);
+    expect(recordAuditLog).not.toHaveBeenCalled();
+  });
+});
+
+describe("getSorobanOutboxMetrics (#885)", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("counts rows per status, scoped to the maintainer org when given", async () => {
+    const counts: Record<string, number> = { PENDING: 3, PROCESSING: 1, COMPLETED: 7, FAILED: 2 };
+    vi.mocked(prisma.sorobanOutbox.count).mockImplementation((async (args: { where: { status?: string } }) =>
+      args.where.status ? counts[args.where.status] : 13) as never);
+
+    await expect(getSorobanOutboxMetrics("org-1")).resolves.toEqual({
+      total: 13,
+      pending: 3,
+      processing: 1,
+      completed: 7,
+      failed: 2,
+    });
+    for (const [args] of vi.mocked(prisma.sorobanOutbox.count).mock.calls) {
+      expect((args as { where: { maintainerOrgId?: string } }).where.maintainerOrgId).toBe("org-1");
+    }
+  });
+
+  it("does not scope by org when none is given", async () => {
+    vi.mocked(prisma.sorobanOutbox.count).mockResolvedValue(0 as never);
+    await getSorobanOutboxMetrics();
+    for (const [args] of vi.mocked(prisma.sorobanOutbox.count).mock.calls) {
+      expect(args).not.toHaveProperty("where.maintainerOrgId");
+    }
+  });
+});

@@ -37,6 +37,64 @@ function buildConfig(overrides: Partial<NetworkConfig> = {}): NetworkConfig {
 }
 
 describe("NetworkStatusPanel", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("renders a degraded health response without treating the instance as unavailable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ status: "degraded", latencyMs: 42, network: "testnet" }),
+      })
+    );
+
+    render(
+      <NetworkStatusPanel
+        config={buildConfig({
+          sorobanUrl: "https://mainnet.sorobanrpc.com",
+          sorobanNetwork: "mainnet",
+          mismatched: false,
+          warnings: [],
+        })}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("rpc-health")).toHaveAttribute("data-status", "degraded");
+    });
+    expect(screen.getByText(/RPC health: Degraded/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("rpc-health-error")).not.toBeInTheDocument();
+  });
+
+  it("announces a health endpoint 503 as unavailable", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: false,
+        status: 503,
+      })
+    );
+
+    render(
+      <NetworkStatusPanel
+        config={buildConfig({
+          sorobanUrl: "https://mainnet.sorobanrpc.com",
+          sorobanNetwork: "mainnet",
+          mismatched: false,
+          warnings: [],
+        })}
+      />
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("rpc-health-error")).toHaveTextContent(
+        "Health check failed (HTTP 503)."
+      );
+    });
+  });
+
   it("shows a paused-network empty state with actionable steps when networks mismatch", () => {
     render(<NetworkStatusPanel config={buildConfig()} />);
 

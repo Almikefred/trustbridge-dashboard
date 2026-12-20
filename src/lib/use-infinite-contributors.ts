@@ -16,9 +16,9 @@ const ITEMS_PER_PAGE = 25;
  * React Query hook for infinite scroll pagination of contributors.
  * Uses cursor-based pagination to efficiently fetch large contributor lists.
  */
-export function useInfiniteContributors() {
+export function useInfiniteContributors(orgId?: string) {
   return useInfiniteQuery<PaginatedContributorsResponse>({
-    queryKey: ["contributors", "infinite"],
+    queryKey: ["contributors", "infinite", orgId ?? null],
     queryFn: async ({ pageParam = null }) => {
       const params = new URLSearchParams({
         limit: String(ITEMS_PER_PAGE),
@@ -51,17 +51,29 @@ export function useInfiniteContributors() {
       return (await response.json()) as PaginatedContributorsResponse;
     },
     getNextPageParam: (lastPage) =>
-      lastPage.hasMore ? lastPage.nextCursor : undefined,
+      lastPage.hasMore && lastPage.nextCursor ? lastPage.nextCursor : undefined,
     initialPageParam: null,
   });
 }
 
 /**
  * Flatten infinite query pages into a single array of contributors.
+ * Deduplicates contributors that appear across page boundaries while
+ * preserving first-seen order.
  */
 export function flattenContributorPages(
   data: ReturnType<typeof useInfiniteContributors>["data"]
 ): ContributorRow[] {
   if (!data?.pages) return [];
-  return data.pages.flatMap((page) => page.contributors);
+  const seen = new Set<string>();
+  const result: ContributorRow[] = [];
+  for (const page of data.pages) {
+    for (const contributor of page.contributors) {
+      const key = String(contributor.id);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push(contributor);
+    }
+  }
+  return result;
 }

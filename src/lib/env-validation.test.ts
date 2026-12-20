@@ -1,5 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
+  detectInsecurePubnetUrls,
+  detectPassphraseNetworkMismatch,
   ENV_VALIDATION_REASON_CODES,
   validateEnv,
 } from "@/lib/env-validation";
@@ -422,6 +424,88 @@ describe("env-validation", () => {
       expect(() => validateEnv()).toThrow(
         ENV_VALIDATION_REASON_CODES.INVALID_REGISTRY_MODE,
       );
+    });
+  });
+
+  describe("validateEnv - pubnet https and passphrase/network consistency (#882)", () => {
+    const PUBNET = "Public Global Stellar Network ; September 2015";
+    const TESTNET = "Test SDF Network ; September 2015";
+    const FUTURENET = "Test SDF Future Network ; October 2022";
+
+    it("accepts https pubnet endpoints with the pubnet passphrase", () => {
+      process.env = {
+        ...BASE_VALID_ENV,
+        SOROBAN_RPC_URL: "https://mainnet.sorobanrpc.com",
+        SOROBAN_NETWORK_PASSPHRASE: PUBNET,
+      };
+      expect(() => validateEnv()).not.toThrow();
+    });
+
+    it("rejects a plain-http pubnet Horizon URL", () => {
+      process.env = { ...BASE_VALID_ENV, NEXT_PUBLIC_HORIZON_URL: "http://horizon.stellar.org" };
+      expect(() => validateEnv()).toThrow(ENV_VALIDATION_REASON_CODES.INSECURE_PUBNET_URL);
+    });
+
+    it("rejects a plain-http pubnet Soroban RPC URL", () => {
+      process.env = { ...BASE_VALID_ENV, SOROBAN_RPC_URL: "http://mainnet.sorobanrpc.com" };
+      expect(() => validateEnv()).toThrow(/SOROBAN_RPC_URL.*ENV_INSECURE_PUBNET_URL/);
+    });
+
+    it("still allows plain-http testnet and local endpoints", () => {
+      expect(
+        detectInsecurePubnetUrls({
+          NEXT_PUBLIC_HORIZON_URL: "http://horizon-testnet.stellar.org",
+          SOROBAN_RPC_URL: "http://localhost:8000/soroban/rpc",
+        }),
+      ).toEqual([]);
+    });
+
+    it("rejects a testnet passphrase paired with a pubnet RPC", () => {
+      process.env = {
+        ...BASE_VALID_ENV,
+        SOROBAN_RPC_URL: "https://mainnet.sorobanrpc.com",
+        SOROBAN_NETWORK_PASSPHRASE: TESTNET,
+      };
+      expect(() => validateEnv()).toThrow(ENV_VALIDATION_REASON_CODES.PASSPHRASE_NETWORK_MISMATCH);
+    });
+
+    it("rejects a pubnet passphrase paired with a testnet RPC", () => {
+      expect(
+        detectPassphraseNetworkMismatch({
+          SOROBAN_NETWORK_PASSPHRASE: PUBNET,
+          SOROBAN_RPC_URL: "https://soroban-testnet.stellar.org",
+        }),
+      ).toMatch(/pubnet passphrase .* endpoint is testnet/);
+    });
+
+    it("uses the Horizon network when no Soroban RPC is configured", () => {
+      expect(
+        detectPassphraseNetworkMismatch({
+          SOROBAN_NETWORK_PASSPHRASE: FUTURENET,
+          NEXT_PUBLIC_HORIZON_URL: "https://horizon.stellar.org",
+        }),
+      ).toMatch(/futurenet passphrase .* endpoint is pubnet/);
+      expect(
+        detectPassphraseNetworkMismatch({
+          SOROBAN_NETWORK_PASSPHRASE: FUTURENET,
+          NEXT_PUBLIC_HORIZON_URL: "https://horizon-futurenet.stellar.org",
+        }),
+      ).toBeNull();
+    });
+
+    it("does not flag custom passphrases or unclassifiable endpoints", () => {
+      expect(
+        detectPassphraseNetworkMismatch({
+          SOROBAN_NETWORK_PASSPHRASE: "Standalone Network ; February 2017",
+          SOROBAN_RPC_URL: "https://mainnet.sorobanrpc.com",
+        }),
+      ).toBeNull();
+      expect(
+        detectPassphraseNetworkMismatch({
+          SOROBAN_NETWORK_PASSPHRASE: PUBNET,
+          SOROBAN_RPC_URL: "https://rpc.myteam.internal",
+        }),
+      ).toBeNull();
     });
   });
 });

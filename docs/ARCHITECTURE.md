@@ -778,6 +778,19 @@ CORS headers are applied via `next.config.mjs` → `headers()`:
 - **No credentials header.** `Access-Control-Allow-Credentials` is intentionally omitted — these endpoints don't use cookies.
 - **To configure the allowed origin**, update `ALLOWED_ORIGIN` in `next.config.mjs`.
 
+### Public CORS helper (`src/lib/public-cors.ts`)
+
+Unauthenticated, PII-free route handlers set their own CORS headers with `withPublicCors()` (actual responses) and `publicOptionsResponse(methods)` (204 preflights):
+
+| Header | Value |
+|--------|-------|
+| `Access-Control-Allow-Origin` | `*` |
+| `Access-Control-Allow-Headers` | `Content-Type, X-Cache-Bypass` |
+| `Access-Control-Max-Age` | `86400` (24 hours) |
+| `Access-Control-Allow-Methods` / `Allow` | preflight only — `GET, OPTIONS` (`POST, OPTIONS` for `/api/check`) |
+
+`Access-Control-Allow-Credentials` is never set, so browsers never send cookies cross-origin to these routes. Only `/api/actions/lookup`, `/api/check`, `/api/contract-sync` (GET status), `/api/health`, `/api/openapi.json` and `/api/stats` may use the helper; `src/lib/public-cors.test.ts` fails if any other route imports it.
+
 ### Tests
 
 CORS configuration is tested in `tests/unit/cors.test.ts`:

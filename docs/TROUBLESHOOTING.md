@@ -26,6 +26,47 @@ The status paragraph uses `data-testid="address-check-status"`, `role="status"`
 and `aria-live="polite"`, so assistive technology announces the same stable
 copy. Cancelled checks leave it empty rather than showing stale error text.
 
+## Check API schema version
+
+Every successful `POST /api/check` response includes a `schema_version` field
+set to the current `CHECK_SCHEMA_VERSION` constant (currently `"1.0"`). The
+client accepts any response whose **major** component matches
+`SUPPORTED_CHECK_SCHEMA_MAJOR` (currently `1`), so additive minor bumps are
+backward-compatible.
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| `check_schema_missing` in an error response | The check payload reached a code path that did not call `jsonCheckResult`. | This is a server-side bug; file an issue with the full response body and request ID from `/api/metrics`. |
+| `check_schema_malformed` | The `schema_version` field is present but not a valid `<major>.<minor>` string. | Downgrade the dashboard or update the client to the matching version. |
+| `check_schema_unsupported` | The response major version is higher than `SUPPORTED_CHECK_SCHEMA_MAJOR`. | Update the client library (`check-api-client.ts`) to the latest version. |
+| `check_schema_oversized` | The check request body exceeds `MAX_CHECK_PAYLOAD_BYTES` (64 KiB). | Reduce the payload size; asset codes and issuers should never approach this limit in normal use. |
+
+## Check API idempotency keys
+
+`POST /api/check` and `POST /api/contributors` accept an optional
+`Idempotency-Key` header (8–128 characters, `[A-Za-z0-9_-]`). A blank or
+whitespace-only key is treated as absent. A key that is present but fails the
+character-set or length check returns `400` with an `error` message.
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| `readIdempotencyKey` returns `null` unexpectedly | The header value is blank or contains only whitespace. | Ensure the client sends a non-empty key. |
+| `400` response with key-related error | The key contains characters outside `[A-Za-z0-9_-]` or is shorter than 8 or longer than 128 characters. | Use a UUID (`crypto.randomUUID()`) or a 32-character hex string as the key. |
+
+## Circuit breaker state
+
+The dashboard maintains two independent circuit breakers: one for Horizon and
+one for Soroban RPC (`horizonCircuitBreaker` / `sorobanCircuitBreaker` in
+`src/lib/circuit-breaker.ts`). Their current state is visible in
+`GET /api/metrics` and `GET /api/health`.
+
+| Symptom | Cause | What to do |
+|---|---|---|
+| Repeated `"Stellar services are temporarily unavailable"` errors | A circuit breaker is in `OPEN` state. | Check `/api/health` for the failing upstream. If Horizon is healthy, the breaker may still be recovering — wait for `HORIZON_CB_RECOVERY_MS` (default 30s) or clear a manual trip via the maintainer API. |
+| Soroban outage trips Horizon checks (or vice versa) | Calls are routing through the wrong breaker. | Each upstream must use its own breaker. Confirm `callWithBreaker("horizon", …)` and `callWithBreaker("soroban", …)` are used correctly and that `CIRCUIT_BREAKER_KEYS.horizon !== CIRCUIT_BREAKER_KEYS.soroban`. |
+| `CircuitBreakerForceOpenError: missing_reason` | `forceOpen()` was called without a reason string. | Supply a non-empty `reason` explaining the maintenance window. |
+| `CircuitBreakerForceOpenError: invalid_duration` | `durationMs` was outside the 1 000 ms – 86 400 000 ms (24 h) range. | Use a duration between 1 s and 24 h; prefer the smallest window that covers the maintenance. |
+
 ## Network configuration
 
 | Symptom | Cause | What to do |

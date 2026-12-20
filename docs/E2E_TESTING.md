@@ -62,11 +62,13 @@ from `POST /api/register/recheck`, so the UI and the API never disagree:
 | --- | --- |
 | `account_unfunded` | Horizon has no account record for the address (404). |
 | `account_no_trustline` | Account exists but has no trustline for the asset. |
+| `account_trustline_unauthorized` | Trustline exists but the issuer has not authorized it yet. |
 | `account_low_balance` | Account exists but the balance is below the reserve. |
-| `rate_limited` | Horizon returned 429; the recheck is retryable. |
+| `account_ready` | Funded, authorized trustline, spendable XLM above the floor. |
+| `horizon_rate_limited` | Horizon returned 429; the recheck is retryable. |
 | `horizon_error` | Any other Horizon/network failure; surfaced, never silent success. |
 
-`ready` is the only success state; every other state carries one of the codes
+`ready` (`account_ready`) is the only success state; every other state carries one of the codes
 above so the E2E assertions and the operator runbook stay aligned.
 
 ### Mock Horizon mappings

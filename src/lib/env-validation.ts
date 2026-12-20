@@ -14,6 +14,8 @@ export const ENV_VALIDATION_REASON_CODES = {
   OUTBOX_WORKER_URL_REQUIRED: "OUTBOX_WORKER_URL_REQUIRED",
   CONTRACT_ID_REQUIRED: "CONTRACT_ID_REQUIRED",
   SOROBAN_RPC_URL_REQUIRED: "SOROBAN_RPC_URL_REQUIRED",
+  INSECURE_PUBNET_URL: "ENV_INSECURE_PUBNET_URL",
+  PASSPHRASE_NETWORK_MISMATCH: "ENV_PASSPHRASE_NETWORK_MISMATCH",
 } as const;
 
 export type EnvValidationReasonCode =
@@ -223,6 +225,61 @@ export function detectMixedNetworkConfig(env: {
   };
 }
 
+/** Known network passphrases, keyed by the network `inferNetworkFromUrl` returns. */
+const KNOWN_NETWORK_PASSPHRASES: Record<Exclude<StellarNetwork, "unknown">, string> = {
+  pubnet: "Public Global Stellar Network ; September 2015",
+  testnet: "Test SDF Network ; September 2015",
+  futurenet: "Test SDF Future Network ; October 2022",
+};
+
+/**
+ * Pubnet endpoints must use https: a plain-http Horizon or Soroban RPC URL on
+ * mainnet exposes balances, registrations and signed transactions to
+ * tampering. Returns the offending variable names (empty when consistent).
+ */
+export function detectInsecurePubnetUrls(env: {
+  SOROBAN_RPC_URL?: string;
+  NEXT_PUBLIC_HORIZON_URL?: string;
+}): Array<"SOROBAN_RPC_URL" | "NEXT_PUBLIC_HORIZON_URL"> {
+  const insecure: Array<"SOROBAN_RPC_URL" | "NEXT_PUBLIC_HORIZON_URL"> = [];
+  for (const key of ["NEXT_PUBLIC_HORIZON_URL", "SOROBAN_RPC_URL"] as const) {
+    const value = env[key]?.trim();
+    if (!value || inferNetworkFromUrl(value) !== "pubnet") continue;
+    try {
+      if (new URL(value).protocol !== "https:") insecure.push(key);
+    } catch {
+      // Malformed URLs are reported by the field validator.
+    }
+  }
+  return insecure;
+}
+
+/**
+ * Detects a SOROBAN_NETWORK_PASSPHRASE that names a different network than the
+ * configured endpoints (Soroban RPC first, Horizon as fallback). Unknown
+ * passphrases (e.g. a standalone network) and unclassifiable endpoints are
+ * never flagged. Returns a message, or null when consistent.
+ */
+export function detectPassphraseNetworkMismatch(env: {
+  SOROBAN_NETWORK_PASSPHRASE?: string;
+  SOROBAN_RPC_URL?: string;
+  NEXT_PUBLIC_HORIZON_URL?: string;
+}): string | null {
+  const passphrase = env.SOROBAN_NETWORK_PASSPHRASE?.trim();
+  if (!passphrase) return null;
+  const passphraseNetwork = (
+    Object.keys(KNOWN_NETWORK_PASSPHRASES) as Array<keyof typeof KNOWN_NETWORK_PASSPHRASES>
+  ).find((network) => KNOWN_NETWORK_PASSPHRASES[network] === passphrase);
+  if (!passphraseNetwork) return null;
+
+  const rpcNetwork = inferNetworkFromUrl(env.SOROBAN_RPC_URL);
+  const endpointNetwork =
+    rpcNetwork !== "unknown" ? rpcNetwork : inferNetworkFromUrl(env.NEXT_PUBLIC_HORIZON_URL);
+  if (endpointNetwork === "unknown" || endpointNetwork === passphraseNetwork) return null;
+
+  return `SOROBAN_NETWORK_PASSPHRASE is the ${passphraseNetwork} passphrase but the configured RPC/Horizon endpoint is ${endpointNetwork}; transactions would be signed for the wrong network`;
+}
+
 /**
  * Environment variable schema for the TrustBridge Dashboard.
  * Validates all required and optional configuration at application boot.
@@ -299,6 +356,7 @@ const envSchema = z.object({
       message: "SOROBAN_CONTRACT_ID must be a 56-character Soroban contract id starting with C",
     }),
   SOROBAN_RPC_URL: httpUrlField("SOROBAN_RPC_URL").optional(),
+  SOROBAN_NETWORK_PASSPHRASE: z.string().optional(),
   SOROBAN_OUTBOX_WORKER_URL: httpUrlField("SOROBAN_OUTBOX_WORKER_URL").optional(),
   SOROBAN_OUTBOX_INTERVAL_MS: z
     .string()
@@ -434,6 +492,23 @@ const envSchema = z.object({
       code: z.ZodIssueCode.custom,
       path: ["SOROBAN_CONTRACT_ID"],
       message: `[${mixed.code}] ${mixed.message}`,
+    });
+  }
+
+  for (const key of detectInsecurePubnetUrls(env)) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: [key],
+      message: `[${ENV_VALIDATION_REASON_CODES.INSECURE_PUBNET_URL}] ${key} points at Stellar pubnet over plain http; use an https:// URL`,
+    });
+  }
+
+  const passphraseMismatch = detectPassphraseNetworkMismatch(env);
+  if (passphraseMismatch) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ["SOROBAN_NETWORK_PASSPHRASE"],
+      message: `[${ENV_VALIDATION_REASON_CODES.PASSPHRASE_NETWORK_MISMATCH}] ${passphraseMismatch}`,
     });
   }
 });

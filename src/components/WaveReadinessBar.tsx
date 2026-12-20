@@ -1,6 +1,6 @@
 "use client";
 
-import { calculatePercent, cn } from "@/lib/utils";
+import { calculatePercent, clampPercent, cn } from "@/lib/utils";
 
 interface WaveReadinessBarProps {
   readyCount: number;
@@ -13,7 +13,7 @@ export function WaveReadinessBar({
   totalCount,
   className,
 }: WaveReadinessBarProps) {
-  const percent = calculatePercent(readyCount, totalCount);
+  const percent = clampPercent(calculatePercent(readyCount, totalCount));
 
   return (
     <div className={cn("space-y-2", className)}>
